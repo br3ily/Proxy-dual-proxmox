@@ -1,0 +1,244 @@
+#!/bin/bash
+# == Script para Proxmox: crear CT LXC + proxy Stratum con dashboard ==
+# EDITA estas variables antes de ejecutar:
+CTID=120                       # ID del contenedor en Proxmox
+HOSTNAME="stratum-proxy"       # Nombre del contenedor
+MEMORY=512                     # RAM en MB
+DISK=2                         # Disco en GB
+BRIDGE="vmbr0"                 # Bridge de red en Proxmox
+IP_CT="192.168.1.60/24"        # IP fija que tendrá el CT
+GW="192.168.1.1"               # Gateway
+# ---------------- Pools & credenciales ----------------
+# Pool A: BTC público (stratum)
+BTC_POOL_URL="stratum+tcp://btc.pool.example.com:3333"
+BTC_USER="tuUsuario.worker"    # user para BTC pool (usa tu wallet.worker o lo que pida el pool)
+BTC_PASS="x"
+# Pool B: BCH (solo mining) - dirección a la que conectas (puede ser IP:PORT de tu nodo ckpool)
+BCH_NODE_URL="stratum+tcp://192.168.1.50:3333"   # ejemplo: IP de tu nodo/chkpool que hace solo-mining en BCH
+BCH_USER="tuDireccionBCH"       # o "worker" según tu configuración
+BCH_PASS="x"
+# Reparto de pesos (porcentaje objetivo, se usan como proporción)
+POOL_A_WEIGHT=80
+POOL_B_WEIGHT=20
+# Puerto de escucha del proxy y puerto del dashboard
+PROXY_PORT=3333
+DASHBOARD_PORT=8080
+
+# ======================= NO EDITAR a partir de aquí =======================
+set -e
+
+echo "== Preparando Proxmox: descargar template Debian 12 (si hace falta) =="
+pveam update
+pveam download local debian-12-standard_12.2-1_amd64.tar.zst || true
+
+echo "== Creando CT LXC ID $CTID =="
+pct create $CTID local:vztmpl/debian-12-standard_12.2-1_amd64.tar.zst \
+  --hostname $HOSTNAME \
+  --memory $MEMORY \
+  --cores 1 \
+  --net0 name=eth0,bridge=$BRIDGE,ip=$IP_CT,gw=$GW \
+  --rootfs local-lvm:$DISK \
+  --unprivileged 1 \
+  --features nesting=1
+
+echo "== Iniciando CT $CTID =="
+pct start $CTID
+
+echo "== Instalando Node.js y dependencias en CT $CTID =="
+pct exec $CTID -- bash -lc "apt update && apt install -y curl git build-essential nano"
+
+# Instalar Node.js 18
+pct exec $CTID -- bash -lc "curl -fsSL https://deb.nodesource.com/setup_18.x | bash - && apt install -y nodejs"
+
+# Crear carpeta del proxy
+pct exec $CTID -- bash -lc "mkdir -p /opt/stratum-proxy && chown root:root /opt/stratum-proxy"
+
+# Escribir el archivo index.js (proxy simple + dashboard)
+pct exec $CTID -- bash -lc "cat > /opt/stratum-proxy/index.js <<'NODEJS'
+/*
+  Simple Stratum TCP proxy + dashboard
+  - Reenvía conexiones TCP entrantes a uno de los upstreams (según peso, por-connection).
+  - No interpreta Stratum; hace un simple pipe bidireccional entre el miner y el target.
+  - Dashboard HTTP en / mostrando conexiones activas y stats.
+*/
+
+const net = require('net');
+const http = require('http');
+const os = require('os');
+const cfg = require('./config.json');
+
+const listenPort = cfg.listen.port;
+const listenHost = cfg.listen.host || '0.0.0.0';
+const dashboardPort = cfg.dashboard.port || 8080;
+
+let stats = {
+  totalConnections: 0,
+  connectionsByPool: {},
+  activeConnections: 0,
+  createdAt: new Date().toISOString()
+};
+
+cfg.servers.forEach(s => {
+  stats.connectionsByPool[s.name] = { total: 0, active: 0, weight: s.weight };
+});
+
+// Weighted selection: build array of cumulative weights
+let selectionArray = [];
+cfg.servers.forEach(s => {
+  for (let i=0;i<s.weight;i++) selectionArray.push(s);
+});
+
+// TCP server for miners
+const server = net.createServer((clientSocket) => {
+  stats.totalConnections++;
+  stats.activeConnections++;
+
+  // choose target by random weighted selection (approximate ratio over many connections)
+  const target = selectionArray[Math.floor(Math.random()*selectionArray.length)];
+  stats.connectionsByPool[target.name].total++;
+  stats.connectionsByPool[target.name].active++;
+
+  const targetHost = target.host;
+  const targetPort = target.port;
+  const upstream = net.createConnection({ host: targetHost, port: targetPort }, () => {
+    // on connect, if target needs user/pass injection we don't alter packets (miner usually sends login)
+  });
+
+  // pipe data both ways
+  clientSocket.pipe(upstream);
+  upstream.pipe(clientSocket);
+
+  // handle close / errors
+  const cleanup = () => {
+    try {
+      clientSocket.destroy();
+    } catch(e){}
+    try {
+      upstream.destroy();
+    } catch(e){}
+    stats.activeConnections--;
+    if (stats.connectionsByPool[target.name]) stats.connectionsByPool[target.name].active--;
+  };
+
+  clientSocket.on('error', cleanup);
+  upstream.on('error', cleanup);
+  clientSocket.on('close', cleanup);
+  upstream.on('close', cleanup);
+});
+
+server.on('error', (e) => {
+  console.error('Server error', e);
+});
+server.listen(listenPort, listenHost, () => {
+  console.log(`Stratum proxy listening on ${listenHost}:${listenPort}`);
+});
+
+// Simple Dashboard
+const htmlPage = () => {
+  let rows = '';
+  for (const name of Object.keys(stats.connectionsByPool)) {
+    const p = stats.connectionsByPool[name];
+    rows += `<tr><td>${name}</td><td>${p.weight}</td><td>${p.total}</td><td>${p.active}</td></tr>`;
+  }
+  return `<!doctype html>
+  <html><head><meta charset="utf-8"><title>Stratum Proxy Dashboard</title>
+  <style>body{font-family:Arial;padding:16px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:8px}</style>
+  </head><body>
+  <h2>Stratum Proxy Dashboard</h2>
+  <p>Started: ${stats.createdAt}</p>
+  <p>Total connections ever: ${stats.totalConnections}</p>
+  <p>Active connections: ${stats.activeConnections}</p>
+  <table><thead><tr><th>Pool</th><th>Weight</th><th>Total connections</th><th>Active</th></tr></thead><tbody>${rows}</tbody></table>
+  <p>Config: listening ${listenHost}:${listenPort}</p>
+  </body></html>`;
+};
+
+const httpServer = http.createServer((req, res) => {
+  if (req.url === '/metrics' || req.url === '/stats') {
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify(stats));
+  } else {
+    res.setHeader('Content-Type','text/html; charset=utf-8');
+    res.end(htmlPage());
+  }
+});
+httpServer.listen(dashboardPort, () => {
+  console.log(`Dashboard listening on :${dashboardPort}`);
+});
+NODEJS"
+
+# Crear config.json con los upstreams parseados (extraemos host y puerto)
+pct exec $CTID -- bash -lc "cat > /opt/stratum-proxy/config.json <<CONFIG
+{
+  \"listen\": {
+    \"host\": \"0.0.0.0\",
+    \"port\": $PROXY_PORT
+  },
+  \"dashboard\": {
+    \"port\": $DASHBOARD_PORT
+  },
+  \"servers\": [
+    {
+      \"name\": \"pool_a_btc_public\",
+      \"url\": \"$BTC_POOL_URL\",
+      \"host\": \"$(echo $BTC_POOL_URL | sed -E 's|.*://||' | sed -E 's|:.*||')\",
+      \"port\": $(echo $BTC_POOL_URL | sed -E 's|.*:([0-9]+).*|\\1|' || echo 3333),
+      \"user\": \"$BTC_USER\",
+      \"pass\": \"$BTC_PASS\",
+      \"weight\": $POOL_A_WEIGHT
+    },
+    {
+      \"name\": \"pool_b_bch_solo\",
+      \"url\": \"$BCH_NODE_URL\",
+      \"host\": \"$(echo $BCH_NODE_URL | sed -E 's|.*://||' | sed -E 's|:.*||')\",
+      \"port\": $(echo $BCH_NODE_URL | sed -E 's|.*:([0-9]+).*|\\1|' || echo 3333),
+      \"user\": \"$BCH_USER\",
+      \"pass\": \"$BCH_PASS\",
+      \"weight\": $POOL_B_WEIGHT
+    }
+  ]
+}
+CONFIG
+"
+
+# Crear package.json simple
+pct exec $CTID -- bash -lc "cat > /opt/stratum-proxy/package.json <<PKG
+{
+  \"name\": \"stratum-proxy-simple\",
+  \"version\": \"0.1.0\",
+  \"main\": \"index.js\",
+  \"scripts\": { \"start\": \"node index.js\" },
+  \"dependencies\": {}
+}
+PKG
+"
+
+# Crear systemd service para que arranque al boot
+pct exec $CTID -- bash -lc "cat > /etc/systemd/system/stratum-proxy.service <<'SERVICE'
+[Unit]
+Description=Stratum Proxy Simple
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/stratum-proxy
+ExecStart=/usr/bin/node /opt/stratum-proxy/index.js
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+"
+
+echo "== Permisos y habilitar servicio =="
+pct exec $CTID -- bash -lc "chmod +x /opt/stratum-proxy/index.js && systemctl daemon-reload && systemctl enable stratum-proxy && systemctl start stratum-proxy"
+
+IP_CT_ONLY=$(echo $IP_CT | cut -d/ -f1)
+echo ""
+echo "✅ Hecho."
+echo "Conecta tu ASIC a: stratum+tcp://$IP_CT_ONLY:$PROXY_PORT"
+echo "Dashboard: http://$IP_CT_ONLY:$DASHBOARD_PORT  (o http://$IP_CT_ONLY:$DASHBOARD_PORT/stats para JSON)"
+echo ""
+echo "Nota: este proxy hace forwarding TCP simple por conexión (no modifica la carga). Para pools que requieran user/pass en la conexión, el miner suele enviar login al inicio; si tu pool necesita que el proxy injecte credenciales, habría que ajustar para modificar el primer paquete (se puede añadir si lo necesitas)."
